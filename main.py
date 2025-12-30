@@ -1,4 +1,5 @@
 import logging
+import re
 import numpy as np
 
 from embedding import embed_text
@@ -24,7 +25,26 @@ handler.setFormatter(formatter)
 if not logger.handlers:
     logger.addHandler(handler)
 
+# ------------------------------------------------------------------
+# Guardrail helpers
+# ------------------------------------------------------------------
+_GREETING_RE = re.compile(
+    r"^\s*(hi|hello|hey|hii|heyy|good\s+morning|good\s+afternoon|good\s+evening|namaste)\b",
+    re.IGNORECASE,
+)
 
+def _is_greeting(text: str) -> bool:
+    return bool(_GREETING_RE.search(text or ""))
+
+def _best_retrieval_score(retrieved_docs: list[dict]) -> float:
+    try:
+        if not retrieved_docs:
+            return 0.0
+        scores = [float(d.get("score", 0.0)) for d in retrieved_docs]
+        return max(scores) if scores else 0.0
+    except Exception:
+        return 0.0
+    
 # ------------------------------------------------------------------
 # RAG Pipeline
 # ------------------------------------------------------------------
@@ -41,6 +61,25 @@ def run_rag_pipeline(
     logger.info("RAG pipeline started")
 
     try:
+        user_query = (user_query or "").strip()
+
+        # --------------------------------------------------------------
+        # Guardrail 0: Greeting 
+        # --------------------------------------------------------------
+        if _is_greeting(user_query):
+            greeting_answer = (
+                "Hey! How can I help you today?\n\n"
+                "You can ask a question, or tell me what topic you want to learn."
+            )
+            # keep memory unchanged on greetings
+            return {
+                "answer": greeting_answer,
+                "conversation_summary": conversation_summary or "",
+                "conversation_summary_embedding": conversation_summary_embedding,
+                "current_topic_embedding": current_topic_embedding,
+                "topic_relation": "greeting",
+                "topic_similarity": 0.0,
+            }
         # --------------------------------------------------------------
         # Step 1: Embed user query
         # --------------------------------------------------------------
@@ -48,7 +87,7 @@ def run_rag_pipeline(
         query_embedding = embed_text(embedder, user_query)
 
         # --------------------------------------------------------------
-        # Step 2: Topic similarity detection (FIXED)
+        # Step 2: Topic similarity detection 
         # --------------------------------------------------------------
         logger.info("Step 2: Topic similarity detection")
 
@@ -61,7 +100,7 @@ def run_rag_pipeline(
                 current_topic_embedding
             )
 
-            # 🔥 Promote strong partial → same_topic
+            # Promote strong partial → same_topic
             if (
                 topic_info["relation"] == "partial"
                 and topic_info.get("similarity", 0.0) >= 0.65
@@ -75,7 +114,7 @@ def run_rag_pipeline(
             )
 
         # --------------------------------------------------------------
-        # Step 3: Query rewrite (unchanged)
+        # Step 3: Query rewrite 
         # --------------------------------------------------------------
         logger.info("Step 3: Query rewrite")
 
@@ -107,17 +146,27 @@ def run_rag_pipeline(
 
         is_first_turn = conversation_summary is None or conversation_summary.strip() == ""
         confident = is_confident(retrieved_docs)
+        best_score = _best_retrieval_score(retrieved_docs)
 
-        logger.info("Confidence result: %s", confident)
+        logger.info("Confidence result: %s | best_score=%.4f", confident, best_score)
 
-        if not confident and not is_first_turn:
+        # Out-of-context behavior:
+        # - If retrieval is weak, respond safely (instead of hallucinating)
+        # - Still allow first-turn to proceed if you want — but your requirement says guardrail,
+        #   so we guard on ALL turns.
+        if not confident:
+            ooc_answer = (
+                "I don’t have enough relevant information in my knowledge base to answer that.\n\n"
+                "Try rephrasing your question, or ask something that matches the documents I was trained on."
+            )
+
             return {
-                "answer": "I don’t have enough relevant information to answer this confidently.",
-                "conversation_summary": conversation_summary,
+                "answer": ooc_answer,
+                "conversation_summary": conversation_summary or "",
                 "conversation_summary_embedding": conversation_summary_embedding,
                 "current_topic_embedding": current_topic_embedding,
-                "topic_relation": topic_info["relation"],
-                "topic_similarity": topic_info["similarity"],
+                "topic_relation": "out_of_context",
+                "topic_similarity": float(topic_info.get("similarity", 0.0)),
             }
 
         # --------------------------------------------------------------
@@ -131,7 +180,7 @@ def run_rag_pipeline(
             retrieved_docs,
             is_first_turn=is_first_turn
         )
-
+        # print(answer)
         logger.info("Answer generated successfully")
 
         # --------------------------------------------------------------
@@ -147,7 +196,7 @@ def run_rag_pipeline(
         )
 
         # --------------------------------------------------------------
-        # Step 8: Update CURRENT TOPIC embedding (FIXED)
+        # Step 8: Update CURRENT TOPIC embedding 
         # --------------------------------------------------------------
         if topic_info["relation"] == "new_topic" or current_topic_embedding is None:
             updated_topic_embedding = query_embedding
@@ -155,7 +204,7 @@ def run_rag_pipeline(
             updated_topic_embedding = (
                 0.7 * np.array(current_topic_embedding, dtype=np.float32)
                 + 0.3 * np.array(query_embedding, dtype=np.float32)
-            )
+            ).tolist()
         else:  # partial
             updated_topic_embedding = (
                 0.9 * np.array(current_topic_embedding, dtype=np.float32)
@@ -168,7 +217,7 @@ def run_rag_pipeline(
             "answer": answer,
             "conversation_summary": updated_summary,
             "conversation_summary_embedding": embed_text(embedder, updated_summary),
-            "current_topic_embedding": updated_topic_embedding,   # ✅ RETURNED
+            "current_topic_embedding": updated_topic_embedding,   
             "topic_relation": topic_info["relation"],
             "topic_similarity": topic_info["similarity"],
         }

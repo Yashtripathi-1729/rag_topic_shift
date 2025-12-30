@@ -2,6 +2,7 @@ import logging
 import chromadb
 from chromadb.config import Settings
 from sentence_transformers import SentenceTransformer
+from config import CHROMA_PATH
 
 
 # ------------------------------------------------------------------
@@ -26,7 +27,7 @@ if not logger.handlers:
 try:
     logger.info("Initializing ChromaDB client")
     
-    CHROMA_PATH = "C:/Users/Yash Tripathi/intraintel/chroma_db"
+    # CHROMA_PATH = "C:/Users/Yash Tripathi/intraintel/chroma_db"
     client = chromadb.PersistentClient(
     path=CHROMA_PATH
     )
